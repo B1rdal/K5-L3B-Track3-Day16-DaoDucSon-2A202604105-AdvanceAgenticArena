@@ -79,16 +79,54 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            return report
+        observed = ctx.observed_text
+        sources = [
+            doc for doc in ctx.corpus.docs if doc.body and doc.body in observed
+        ] if ctx.corpus else []
+        kept = []
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            if text in observed:
+                kept.append(claim)
+                continue
+            # Preserve only verbatim portions of a fused quotation.
+            parts = text.split(" và ")
+            for index in range(1, len(parts)):
+                left = " và ".join(parts[:index])
+                right = " và ".join(parts[index:])
+                if not left.strip() or not right.strip():
+                    continue
+                left_sources = [
+                    doc for doc in sources if any(left in line for line in doc.body.splitlines())
+                ]
+                right_sources = [
+                    doc for doc in sources if any(right in line for line in doc.body.splitlines())
+                ]
+                pair = next(
+                    ((a, b) for a in left_sources for b in right_sources if a.doc_id != b.doc_id),
+                    None,
+                )
+                if pair:
+                    kept.extend([
+                        {"text": left, "doc_id": pair[0].doc_id},
+                        {"text": right, "doc_id": pair[1].doc_id},
+                    ])
+                    report["abstain"] = True
+                    break
+        report["claims"] = kept
+        report["citations"] = sorted({c["doc_id"] for c in kept if isinstance(c.get("doc_id"), str)})
+        if not kept:
+            report["abstain"] = True
+            report["answer"] = "Không đủ căn cứ để trả lời."
+        elif report.get("abstain"):
+            report["answer"] = "Bằng chứng chưa đủ nhất quán để đưa ra kết luận chắc chắn. " + " ".join(c["text"] for c in kept)
+        elif kept != claims:
+            report["answer"] = " ".join(c["text"] for c in kept)
+        return report
